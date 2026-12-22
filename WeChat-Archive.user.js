@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         微信网页保存助手 · PDF / Markdown / HTML
 // @namespace    local.wechat.archive
-// @version      1.1.0
-// @description  保存当前微信页面或正文，内置媒体打包和 Markdown 转换工具。
+// @version      1.2.0
+// @description  微信公众号文章下载，支持直接保存 PDF、打印、Markdown 媒体包、离线 HTML 和自定义文件名。
 // @homepageURL  https://github.com/Ledyce-Lee/WeChat-Archive
 // @downloadURL  https://raw.githubusercontent.com/Ledyce-Lee/WeChat-Archive/main/WeChat-Archive.user.js
 // @updateURL    https://raw.githubusercontent.com/Ledyce-Lee/WeChat-Archive/main/WeChat-Archive.user.js
@@ -23,35 +23,192 @@
 (function () {
   'use strict';
   const host = document.createElement('div');
-  host.style.cssText = 'position:fixed;right:18px;bottom:72px;z-index:2147483647';
+  host.style.cssText = 'position:fixed;right:16px;bottom:32px;z-index:2147483647';
   const panel = host.attachShadow({mode:'open'});
+  const icons = {
+    save:'M12 3v12m-5-5 5 5 5-5M4 15v4q0 2 2 2h12q2 0 2-2v-4',
+    print:'M6 9V3h12v6M6 17H3V9h18v8h-3M6 14h12v7H6z',
+    settings:'M3 7h4m4 0h10M3 17h10m4 0h4M7 5h4v4H7zM13 15h4v4h-4z',
+    md:'M2 5h20v14H2zM6 15V9l3 3 3-3v6m5-6v6m-2-2 2 2 2-2',
+    html:'m7 7-5 5 5 5m10-10 5 5-5 5M14 4l-4 16',
+    close:'m6 6 12 12M6 18 18 6'
+  };
+  function icon(key) {
+    return `<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="${icons[key]}"/></svg>`;
+  }
+  const themes = {蓝:'#0072ed',青:'#007f83',紫:'#7042d2',莓:'#bd376c',橙:'#bc5015'};
   panel.innerHTML = `
     <style>
-      :host{font:14px/1.6 system-ui;color:#21302c}
-      details{background:white;border-radius:14px;box-shadow:0 3px 22px #1233}
-      summary{list-style:none;cursor:pointer;background:#087955;color:white;padding:9px 16px;border-radius:14px}
-      details[open] summary{border-radius:14px 14px 0 0}
-      section{width:236px;padding:12px;max-height:calc(100vh - 150px);overflow:auto}
-      fieldset{border:0;margin:10px 0;padding:0}
-      label{cursor:pointer;display:inline-block;width:48%;margin:2px 0}
-      input{accent-color:#087955;vertical-align:middle}
-      small{display:block;color:#476358;overflow-wrap:anywhere;margin:5px 0}
-      button,select{font:inherit;color:inherit;display:block;width:100%;padding:7px;border:0;border-radius:7px;cursor:pointer;background:#eef5f2;margin-bottom:6px}
-      button:hover{background:#d7efe6}button:disabled{opacity:.5}
-      output{display:block;font-size:13px;overflow-wrap:anywhere}
+      :host{all:initial;font:14px/1.45 -apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif;color:#141d2c;color-scheme:light}
+      *{box-sizing:border-box}
+      .glass{--hair:1px solid #20354b22;--soft:color-mix(in srgb,var(--accent) 7%,transparent);
+        position:relative;isolation:isolate;border-radius:32px;
+        background:linear-gradient(140deg,#ffffff68,#ffffff12 43%,var(--soft)),#ffffff52;
+        box-shadow:0 18px 54px #0e244028,0 3px 12px #11203b13,0 0 0 .6px #24355821,
+          inset 0 1.6px 1px #fff,inset 1px 0 1px #fffd,inset -1px -1px 1px #fffa,inset 0 -3px 9px #ffffff55}
+      .glass:before,.glass:after{position:absolute;content:"";inset:0;border-radius:inherit;pointer-events:none;z-index:-1}
+      .glass:before{backdrop-filter:blur(14px) saturate(140%);
+        background:linear-gradient(120deg,#ffffff42,transparent 48%,#ffffff19),#ffffff45;
+        box-shadow:inset 0 2px 3px #ffffffab,inset 0 -3px 6px #ffffff69,inset 2px 0 7px #ffffff66}
+      @supports(backdrop-filter:url(#glassLens)){.glass:before{backdrop-filter:blur(12px) contrast(78%) brightness(115%) saturate(140%) url(#glassLens)}}
+      .glass:after{padding:1.4px;background:linear-gradient(145deg,white 2%,#fff2 37%,#fff0 55%,white 96%);
+        mask:linear-gradient(black 0 0) content-box,linear-gradient(black 0 0);mask-composite:exclude}
+      summary,button,label,select,input{cursor:pointer}
+      summary,button,.row,.themes,.options label,.formats{display:flex;align-items:center;gap:9px}
+      summary{list-style:none;font-weight:600}
+      summary::-webkit-details-marker{display:none}
+      .glass>summary{padding:12px 19px;font-size:15px}
+      .glass>summary svg:first-child{color:var(--accent);width:21px;height:21px}
+      .glass:not([open])>summary svg:last-child,.glass[open]>summary svg:first-child{display:none}
+      .glass[open]>summary{padding:19px 20px 13px 24px;font-size:21px;letter-spacing:-.5px}
+      .glass>summary svg:last-child{margin-left:auto;border-radius:50%;background:#283c5810;width:29px;height:29px;padding:6px;color:#253854}
+      section{width:min(354px,calc(100vw - 32px));max-height:calc(100dvh - 110px);overflow:auto;padding:0 23px 22px;scrollbar-width:thin}
+      .row{justify-content:space-between;min-height:38px}
+      button,select{color:inherit;font:inherit;background:none;border:0}
+      select{appearance:none;padding:3px 17px 3px 0;text-align:right;color:#32445a;
+        background:linear-gradient(45deg,transparent 47%,currentColor 50% 65%,transparent 68%) right 5px center/6px 6px no-repeat,
+          linear-gradient(-45deg,transparent 47%,currentColor 50% 65%,transparent 68%) right center/6px 6px no-repeat}
+      input{accent-color:var(--accent);margin:0}
+      .themes{gap:13px;padding-right:5px}
+      .themes input{appearance:none;width:18px;height:18px;border-radius:50%;background:radial-gradient(circle at 35% 18%,#fff8,transparent 55%),var(--dot);box-shadow:inset 0 1px 2px #fff9,0 .5px 1px #11223844}
+      .themes input:checked{outline:2px solid var(--dot);outline-offset:2px}
+      .themes input:focus-visible{box-shadow:0 0 0 6px #fff}
+      .card{border-top:var(--hair);padding-top:14px;margin-top:12px}
+      .options{display:grid;grid-template-columns:1fr 1fr;gap:12px 16px;margin:12px 0}
+      .options input{appearance:none;display:grid;place-items:center;width:19px;height:19px;border:1.2px solid #425c7a66;border-radius:50%;background:#fff2}
+      .options input:checked{background:var(--accent);border-color:transparent}
+      .options input:checked:after{content:"";width:4px;height:9px;border:solid white;border-width:0 2px 2px 0;transform:translateY(-1px) rotate(45deg)}
+      small,output{display:block;color:#394b63;overflow-wrap:anywhere;font-size:12px;line-height:1.55}
+      .formats{margin:18px 0 0;padding:3px;gap:0;border-radius:22px;background:#192c4712;box-shadow:inset 0 1px 2px #1e375411,0 1px 1px #fffa}
+      .formats label{flex:1;text-align:center;font-size:13px;font-weight:550;border-radius:20px;padding:7px 3px;position:relative}
+      .formats label:nth-child(2){flex:1.45}
+      .formats input{position:absolute;inset:0;opacity:0;width:100%;height:100%}
+      .formats label:has(:checked){background:#ffffffce;box-shadow:0 1px 5px #12243a24,inset 0 1px 1px #fff}
+      .formats label:has(:focus-visible){outline:2px solid var(--accent)}
+      .settings{margin-top:15px}
+      .settings summary{font-weight:500}
+      .settings summary:after{content:"";width:7px;height:7px;border:solid currentColor;border-width:0 1.6px 1.6px 0;transform:rotate(45deg);margin:-4px 5px 0 auto}
+      .settings[open] summary:after{transform:rotate(225deg);margin-top:4px}
+      .settings[open] summary{margin-bottom:7px}
+      .settings .row{font-size:13px;min-height:34px}
+      .settings small{margin-top:6px}
+      input[type=range]{appearance:none;width:42%;height:5px;border-radius:5px;background:linear-gradient(to right,var(--accent) var(--fill),#27334926 var(--fill))}
+      input[type=range]::-webkit-slider-thumb{appearance:none;width:22px;height:22px;border-radius:50%;background:white;box-shadow:0 1px 5px #23426045}
+      .actions{display:flex;gap:10px;margin-top:18px}
+      button{flex:1;justify-content:center;height:44px;font-weight:600;border-radius:24px;transition:transform .18s;
+        background:linear-gradient(135deg,#fffa,#ffffff40);box-shadow:inset 0 1px 2px #fff,0 2px 6px #17304d19,0 0 0 .5px #20344e14}
+      button.primary{color:white;background:linear-gradient(170deg,#fff3,transparent 64%),var(--accent);
+        box-shadow:inset 0 1.5px 2px #fffa,inset 0 -1px 2px #081d4b30,0 4px 12px color-mix(in srgb,var(--accent) 24%,transparent)}
+      button:hover{transform:translateY(-1px);filter:brightness(1.05)}
+      button:active{transform:scale(.97)}
+      button:disabled{opacity:.55;cursor:progress}
+      output:not(:empty){padding:10px 3px 0}
+      [hidden]{display:none!important}
+      @media(prefers-reduced-transparency:reduce){.glass{background:#f5f8fd}.glass:before{display:none}}
     </style>
-    <details><summary>保存网页</summary><section>
-    <select aria-label="保存范围"><option value="page">整个网页</option><option value="article">仅文章正文（含标题）</option></select>
-    <fieldset><legend>文件名（至少选一项）</legend>
+    <svg width="0" height="0" style="position:absolute" aria-hidden="true">
+      <filter id="glassLens" filterUnits="userSpaceOnUse" x="0" y="0" color-interpolation-filters="sRGB">
+        <feImage id="lensMap" result="map" preserveAspectRatio="none"/>
+        <feDisplacementMap in="SourceGraphic" in2="map" scale="32" xChannelSelector="R" yChannelSelector="G"/>
+      </filter>
+    </svg>
+    <details class="glass"><summary>${icon('save')}保存网页${icon('close')}</summary><section>
+    <div class="row">主题色<div class="themes" role="radiogroup" aria-label="主题色">
+      ${Object.entries(themes).map(([key,color])=>`<input type="radio" name="theme" value="${key}" style="--dot:${color}" aria-label="${key}色" title="${key}色">`).join('')}
+    </div></div>
+    <label class="row">保存范围<select aria-label="保存范围"><option value="page">整个网页</option><option value="article">仅文章正文</option></select></label>
+    <div class="card"><strong>文件名</strong>
+    <div class="options">
     <label><input type="checkbox" id="date">发布日期</label>
     <label><input type="checkbox" id="account">公众号名称</label>
     <label><input type="checkbox" id="author">作者名称</label>
-    <label><input type="checkbox" id="title">文章标题</label>
-    <small aria-label="文件名预览" aria-live="polite"></small></fieldset>
-    <button value="pdf">PDF · 打印另存</button>
-    <button value="md">Markdown + 媒体 ZIP</button>
-    <button value="html">HTML · 内嵌图片</button>
-    <output aria-live="polite"></output></section></details>`;
+    <label><input type="checkbox" id="title">文章标题</label></div>
+    <small aria-label="文件名预览" aria-live="polite"></small></div>
+    <div class="formats" role="radiogroup" aria-label="导出格式">
+    <label><input type="radio" name="format" value="pdf" checked>PDF</label>
+    <label><input type="radio" name="format" value="md">Markdown</label>
+    <label><input type="radio" name="format" value="html">HTML</label>
+    </div>
+    <details class="settings"><summary>${icon('settings')}PDF 下载设置</summary>
+    <label class="row">页面清晰度<select id="dpi"><option value="96">轻量 · 96 dpi</option><option value="144">标准 · 144 dpi</option><option value="192">高清 · 192 dpi</option><option value="240">精细 · 240 dpi</option></select></label>
+    <label class="row">JPEG 质量 <input id="quality" type="range" min="40" max="100" step="1"><span id="percent"></span></label>
+    <label class="row">页边距<select id="margin"><option value="8">窄 · 8 mm</option><option value="15">标准 · 15 mm</option><option value="22">宽 · 22 mm</option></select></label>
+    <small>A4 图片型 PDF。复制文字请用「打开打印」。</small></details>
+    <div class="actions">
+    <button class="primary" value="pdf">${icon('save')}保存 PDF</button>
+    <button value="print">${icon('print')}打开打印</button>
+    </div><output aria-live="polite"></output></section></details>`;
+  const glass = panel.querySelector('.glass');
+  // 仅在圆角边缘折射背景，中心保持平整，避免文字随背景变形。
+  const lens = panel.querySelector('#lensMap');
+  const lensFilter = panel.querySelector('#glassLens');
+  const lensObserver = new ResizeObserver(() => {
+    const width = glass.offsetWidth;
+    const height = glass.offsetHeight;
+    if (!width || !height) return;
+    const radius = Math.min(32,height/2);
+    const map = document.createElement('canvas');
+    map.width = width;
+    map.height = height;
+    const ctx = map.getContext('2d');
+    ctx.fillStyle = 'rgb(128,128,128)';
+    ctx.fillRect(0,0,width,height);
+    const pixels = ctx.getImageData(0,0,width,height);
+    for (let y=0; y<height; y++) {
+      for (let x=0; x<width; x++) {
+        const dx = x-Math.max(radius,Math.min(width-radius,x));
+        const dy = y-Math.max(radius,Math.min(height-radius,y));
+        const distance = Math.hypot(dx,dy);
+        const depth = radius-distance;
+        if (depth<0 || depth>12 || !distance) continue;
+        const shift = 120*(1-depth/12)**2;
+        const index = 4*(y*width+x);
+        pixels.data[index] = 128-shift*dx/distance;
+        pixels.data[index+1] = 128-shift*dy/distance;
+      }
+    }
+    ctx.putImageData(pixels,0,0);
+    lensFilter.setAttribute('width',width);
+    lensFilter.setAttribute('height',height);
+    lens.setAttribute('width',width);
+    lens.setAttribute('height',height);
+    lens.setAttribute('href',map.toDataURL());
+  });
+  lensObserver.observe(glass);
+  const saveButton = panel.querySelector('.primary');
+  for (const option of panel.querySelectorAll('[name=format]')) {
+    option.onchange = () => {
+      const format = option.value;
+      panel.querySelector('.settings').hidden = format!=='pdf';
+      panel.querySelector('[value=print]').hidden = format!=='pdf';
+      saveButton.value = format;
+      saveButton.lastChild.textContent = {pdf:'保存 PDF',md:'保存 Markdown 媒体包 (.zip)',html:'保存离线 HTML'}[format];
+      panel.querySelector('output').textContent = '';
+    };
+  }
+  const selectedTheme = GM_getValue('theme','蓝');
+  for (const radio of panel.querySelectorAll('[name=theme]')) {
+    radio.checked = radio.value===selectedTheme;
+    radio.onchange = () => {
+      glass.style.setProperty('--accent',themes[radio.value]);
+      GM_setValue('theme',radio.value);
+    };
+  }
+  glass.style.setProperty('--accent',themes[selectedTheme] || themes.蓝);
+  const settings = {dpi:144,quality:86,margin:15};
+  for (const [key,initial] of Object.entries(settings)) {
+    const input = panel.querySelector('#'+key);
+    input.value = GM_getValue('pdf_'+key,initial);
+    if (!input.value) input.value=initial;
+    function update() {
+      settings[key] = Number(input.value);
+      glass.style.setProperty('--fill',((settings.quality-40)/60*100)+'%');
+      panel.querySelector('#percent').textContent = settings.quality+'%';
+    }
+    update();
+    input.oninput = update;
+    input.onchange = () => GM_setValue('pdf_'+key,settings[key]);
+  }
   document.body.append(host);
   const status = message => { panel.querySelector('output').textContent = message; };
   GM_registerMenuCommand('显示或隐藏保存面板', () => {
@@ -388,10 +545,10 @@
       save(await zip.generateAsync({type:'blob'}),name+'.zip');
     } else {
       const html = '<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta http-equiv="Content-Security-Policy" content="default-src \'none\'; img-src data:; style-src \'unsafe-inline\'">'+doc.head.innerHTML+'</head>'+doc.body.outerHTML+'</html>';
-      if (format==='pdf') await printPage(html,name);
+      if (format==='pdf' || format==='print') await exportPDF(html,name,format);
       else save(new Blob([html],{type:'text/html;charset=utf-8'}),name+'.html');
     }
-    status((format==='pdf'?'打印时请选择“另存为 PDF”。':'已请求下载。')+warning);
+    status((format==='print'?'打印时请选择“另存为 PDF”。':'已请求下载。')+warning);
   }
 
   function save(blob,name) {
@@ -402,7 +559,130 @@
     setTimeout(()=>URL.revokeObjectURL(a.href),60000);
   }
 
-  async function printPage(html,name) {
+  // 每页只有一张 JPEG，直接写入 PDF 的图像流，避免再压缩一次。
+  function imagePDF(pages,width,height,margin) {
+    const chunks = [];
+    const offsets = [0];
+    let length = 0;
+    function write(data) {
+      chunks.push(data);
+      length += typeof data==='string' ? data.length : data.size;
+    }
+    function object(id,body,stream) {
+      offsets[id]=length;
+      write(id+' 0 obj\n'+body);
+      if (stream) {
+        write('\nstream\n');
+        write(stream);
+        write('\nendstream');
+      }
+      write('\nendobj\n');
+    }
+    write('%PDF-1.4\n');
+    object(1,'<< /Type /Catalog /Pages 2 0 R >>');
+    const kids = pages.map((_,i)=>(3+i*3)+' 0 R').join(' ');
+    object(2,`<< /Type /Pages /Count ${pages.length} /Kids [${kids}] >>`);
+    const pt = mm => (mm*72/25.4).toFixed(3);
+    const commands = `q ${pt(210-2*margin)} 0 0 ${pt(297-2*margin)} ${pt(margin)} ${pt(margin)} cm /PageImage Do Q`;
+    pages.forEach((page,index)=>{
+      const id = 3+index*3;
+      object(id,`<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${pt(210)} ${pt(297)}] /Resources << /XObject << /PageImage ${id+1} 0 R >> >> /Contents ${id+2} 0 R >>`);
+      object(id+1,`<< /Type /XObject /Subtype /Image /Width ${width} /Height ${height} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ${page.size} >>`,page);
+      object(id+2,`<< /Length ${commands.length} >>`,commands);
+    });
+    const start = length;
+    write(`xref\n0 ${offsets.length}\n0000000000 65535 f \n`);
+    for (const offset of offsets.slice(1)) write(String(offset).padStart(10,'0')+' 00000 n \n');
+    write(`trailer\n<< /Size ${offsets.length} /Root 1 0 R >>\nstartxref\n${start}\n%%EOF\n`);
+    return new Blob(chunks,{type:'application/pdf'});
+  }
+
+  function pageBreaks(doc,height) {
+    const boxes = [...doc.images].map(img=>img.getBoundingClientRect());
+    const walker = doc.createTreeWalker(doc.body,NodeFilter.SHOW_TEXT);
+    const range = doc.createRange();
+    while (walker.nextNode()) {
+      if (!walker.currentNode.textContent.trim()) continue;
+      range.selectNodeContents(walker.currentNode);
+      boxes.push(...range.getClientRects());
+    }
+    const bottom = Math.ceil(boxes.reduce((end,box)=>Math.max(end,box.bottom),0));
+    if (!bottom) throw Error('未检测到可保存的内容。');
+    const breaks = [0];
+    let start = 0;
+    while (start<bottom) {
+      let end = Math.min(start+height,bottom);
+      // 跨页的图片和文字行移到下一页，重叠元素无法完整避开时仍保证向前推进。
+      while (end<bottom) {
+        let cut = end;
+        for (const box of boxes) {
+          if (box.top<end && box.bottom>end) cut = Math.min(cut,Math.floor(box.top));
+        }
+        if (cut===end || cut<=start) break;
+        end=cut;
+      }
+      breaks.push(end);
+      start=end;
+    }
+    return breaks;
+  }
+
+  async function renderPDF(doc) {
+    const {dpi,quality,margin} = settings;
+    const width = Math.round((210-2*margin)*96/25.4);
+    const height = Math.round((297-2*margin)*96/25.4);
+    const rules = css+`
+      body{margin:0;padding:0;display:flow-root;width:${width}px;max-width:none}
+      img{max-height:${height-4}px;object-fit:contain}
+      table{width:100%;table-layout:fixed}*{overflow-wrap:anywhere}
+    `;
+    doc.querySelector('style').textContent = rules;
+    await Promise.all([...doc.images].map(img=>img.decode()));
+    await doc.fonts.ready;
+    const breaks = pageBreaks(doc,height);
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.round(width*dpi/96);
+    canvas.height = Math.round(height*dpi/96);
+    const ctx = canvas.getContext('2d',{alpha:false});
+    const pages = [];
+    const serializer = new XMLSerializer();
+    const template = doc.body.cloneNode(true);
+    // 固定图片布局。每页仅将这一页用到的图片编码进 SVG。
+    const images = [...template.querySelectorAll('img')].map((img,i)=>{
+      const rect = doc.images[i].getBoundingClientRect();
+      img.style.width=rect.width+'px';
+      img.style.height=rect.height+'px';
+      const src=img.getAttribute('src');
+      img.removeAttribute('src');
+      return {img,rect,src};
+    });
+    for (let i=0;i<breaks.length-1;i++) {
+      status('正在生成 PDF · '+(i+1)+' / '+(breaks.length-1));
+      const top = breaks[i];
+      const end = breaks[i+1];
+      for (const {img,rect,src} of images) {
+        if (rect.bottom>top && rect.top<end) img.setAttribute('src',src);
+        else img.setAttribute('src','data:image/gif;base64,R0lGODlhAQABAAD/ACwAAAAAAQABAAACADs=');
+      }
+      const body = serializer.serializeToString(template);
+      const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${canvas.width}" height="${canvas.height}" viewBox="0 0 ${width} ${height}" preserveAspectRatio="none">
+        <foreignObject width="${width}" height="${end-top}">
+          <div xmlns="http://www.w3.org/1999/xhtml" style="transform:translateY(-${top}px)"><style>${rules}</style>${body}</div>
+        </foreignObject></svg>`;
+      const image = new Image();
+      image.src = 'data:image/svg+xml;charset=utf-8,'+encodeURIComponent(svg);
+      await image.decode();
+      ctx.fillStyle='#fff';
+      ctx.fillRect(0,0,canvas.width,canvas.height);
+      ctx.drawImage(image,0,0);
+      const jpeg = await new Promise(resolve=>canvas.toBlob(resolve,'image/jpeg',quality/100));
+      if (!jpeg) throw Error('页面编码失败，请调低清晰度后重试。');
+      pages.push(jpeg);
+    }
+    return imagePDF(pages,canvas.width,canvas.height,margin);
+  }
+
+  async function exportPDF(html,name,format) {
     const frame = document.createElement('iframe');
     frame.style.cssText='position:fixed;left:-2000px;top:0;width:800px;height:900px;border:0';
     const ready = new Promise(resolve=>{frame.onload=resolve;});
@@ -411,6 +691,14 @@
     await ready;
     const win = frame.contentWindow;
     await win.document.fonts.ready;
+    if (format==='pdf') {
+      try {
+        save(await renderPDF(win.document),name+'.pdf');
+      } finally {
+        frame.remove();
+      }
+      return;
+    }
     const originalTitle = document.title;
     win.document.title = name;
     document.title = name;
