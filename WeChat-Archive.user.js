@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         微信网页保存助手 · PDF / Markdown / HTML
 // @namespace    local.wechat.archive
-// @version      1.2.0
+// @version      1.3.0
 // @description  微信公众号文章下载，支持直接保存 PDF、打印、Markdown 媒体包、离线 HTML 和自定义文件名。
 // @homepageURL  https://github.com/Ledyce-Lee/WeChat-Archive
 // @downloadURL  https://raw.githubusercontent.com/Ledyce-Lee/WeChat-Archive/main/WeChat-Archive.user.js
@@ -130,6 +130,7 @@
     <label><input type="radio" name="format" value="html">HTML</label>
     </div>
     <details class="settings"><summary>${icon('settings')}PDF 下载设置</summary>
+    <label class="row">排版<select id="compact"><option value="1">紧凑</option><option value="0">标准</option></select></label>
     <label class="row">页面清晰度<select id="dpi"><option value="96">轻量 · 96 dpi</option><option value="144">标准 · 144 dpi</option><option value="192">高清 · 192 dpi</option><option value="240">精细 · 240 dpi</option></select></label>
     <label class="row">JPEG 质量 <input id="quality" type="range" min="40" max="100" step="1"><span id="percent"></span></label>
     <label class="row">页边距<select id="margin"><option value="8">窄 · 8 mm</option><option value="15">标准 · 15 mm</option><option value="22">宽 · 22 mm</option></select></label>
@@ -195,7 +196,7 @@
     };
   }
   glass.style.setProperty('--accent',themes[selectedTheme] || themes.蓝);
-  const settings = {dpi:144,quality:86,margin:15};
+  const settings = {compact:1,dpi:144,quality:86,margin:15};
   for (const [key,initial] of Object.entries(settings)) {
     const input = panel.querySelector('#'+key);
     input.value = GM_getValue('pdf_'+key,initial);
@@ -597,6 +598,103 @@
     return new Blob(chunks,{type:'application/pdf'});
   }
 
+  // 仅处理 PDF 的独立文档，保留网页、HTML 和 Markdown 的原始结构。
+  function compactLayout(doc) {
+    const blocks = 'p,div,section,figure,figcaption,article,header,footer,blockquote';
+    for (const el of [...doc.body.querySelectorAll(blocks)].reverse()) {
+      if (el.closest('pre,code,table')) continue;
+      if (!el.textContent.replace(/[\s\u200b\ufeff]/g,'') && !el.querySelector('img,hr,table,pre')) {
+        el.remove();
+        continue;
+      }
+      if (el.querySelector(blocks)) continue;
+      const label = el.textContent.trim();
+      if (/^(?:图表?|表)\s*[一二三四五六七八九十\d]+[：:、.\s]/.test(label) && label.length<140) {
+        el.classList.add('chart-title');
+      } else if (/^(?:资料来源|数据来源|来源|Source)\s*[:：]/i.test(label) && label.length<220) {
+        el.classList.add('chart-source');
+      }
+      // 只合并行首、行尾和连续换行，保留正文内的单个换行。
+      const walker = doc.createTreeWalker(el,NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT);
+      let pendingBreak = null;
+      let seenContent = false;
+      const redundant = [];
+      while (walker.nextNode()) {
+        const node = walker.currentNode;
+        if (node.localName==='br') {
+          if (!seenContent || pendingBreak) redundant.push(node);
+          else pendingBreak=node;
+        } else if (node.localName==='img' || (node.nodeType===3 && node.data.trim())) {
+          seenContent=true;
+          pendingBreak=null;
+        }
+      }
+      if (pendingBreak) redundant.push(pendingBreak);
+      for (const br of redundant) br.remove();
+    }
+    // 只压缩反复出现的浅灰装饰条。
+    const repeated = new Map();
+    for (const img of doc.images) {
+      if (img.naturalWidth < 200 || img.naturalHeight*6>img.naturalWidth) continue;
+      const key = img.getAttribute('src');
+      if (!repeated.has(key)) repeated.set(key,[]);
+      repeated.get(key).push(img);
+    }
+    for (const group of repeated.values()) {
+      if (group.length<3) continue;
+      const canvas = document.createElement('canvas');
+      canvas.width=100;
+      canvas.height=20;
+      const ctx=canvas.getContext('2d');
+      ctx.fillStyle='white';
+      ctx.fillRect(0,0,100,20);
+      ctx.drawImage(group[0],0,0,100,20);
+      const pixels=ctx.getImageData(0,0,100,20).data;
+      let light=true;
+      for (let i=0;i<pixels.length;i+=4) {
+        const [r,g,b]=[pixels[i],pixels[i+1],pixels[i+2]];
+        if (Math.min(r,g,b)<135 || Math.max(r,g,b)-Math.min(r,g,b)>10) {
+          light=false;
+          break;
+        }
+      }
+      if (light) for (const img of group) img.classList.add('ornament');
+    }
+    const elements = doc.body.querySelectorAll('.chart-title,.chart-source,img:not(.ornament)');
+    let caption = null;
+    let chart = null;
+    for (const el of elements) {
+      if (el.matches('.chart-title')) {
+        caption=el;
+        chart=null;
+      } else if (el.matches('.chart-source')) {
+        if (chart) chart.classList.add('with-source');
+        chart=null;
+        caption=null;
+      } else if (el.naturalWidth>=250 && el.naturalHeight>=90) {
+        chart=el;
+        if (caption && el.naturalWidth>=el.naturalHeight) {
+          el.classList.add('chart');
+          caption=null;
+        }
+      }
+    }
+  }
+
+  const compactCSS = `
+    body{line-height:1.48}
+    p,blockquote,figure{margin:0.36em 0}
+    h1,h2,h3,h4{margin:.55em 0 .32em}
+    p:has(img:only-child),figure{margin:4px 0}
+    img{margin-block:3px!important}
+    img.ornament{display:block;height:3px!important;margin:0 auto!important}
+    img.chart{display:block;margin:3px auto!important;object-fit:contain;break-before:avoid}
+    .chart-title{margin:10px 0 3px;line-height:1.35;break-after:avoid}
+    .chart-source{margin:3px 0 10px;line-height:1.35;break-before:avoid}
+    img.with-source{break-after:avoid}
+    @media print{img.chart{max-height:100mm}}
+  `;
+
   function pageBreaks(doc,height) {
     const boxes = [...doc.images].map(img=>img.getBoundingClientRect());
     const walker = doc.createTreeWalker(doc.body,NodeFilter.SHOW_TEXT);
@@ -605,6 +703,23 @@
       if (!walker.currentNode.textContent.trim()) continue;
       range.selectNodeContents(walker.currentNode);
       boxes.push(...range.getClientRects());
+    }
+    // 用整个图组的外框参与分页，避免图题留在页尾或来源单独落到下页。
+    let group = null;
+    for (const el of doc.body.querySelectorAll('.chart-title,.chart-source,img:not(.ornament)')) {
+      const box = el.getBoundingClientRect();
+      if (el.matches('.chart-title')) {
+        group={top:box.top,bottom:box.bottom};
+      } else if (el.matches('.chart-source')) {
+        if (group && group.hasImage && box.top-group.bottom<65 && box.bottom-group.top<height-2) {
+          group.bottom=box.bottom;
+        }
+        group=null;
+      } else if (box.width>150 && box.height>50) {
+        const adjacent=group && !group.hasImage && box.top-group.bottom<80 && box.bottom-group.top<height-2;
+        group={top:adjacent ? group.top : box.top,bottom:box.bottom,hasImage:true};
+        boxes.push(group);
+      }
     }
     const bottom = Math.ceil(boxes.reduce((end,box)=>Math.max(end,box.bottom),0));
     if (!bottom) throw Error('未检测到可保存的内容。');
@@ -631,9 +746,10 @@
     const {dpi,quality,margin} = settings;
     const width = Math.round((210-2*margin)*96/25.4);
     const height = Math.round((297-2*margin)*96/25.4);
-    const rules = css+`
+    const rules = css+(settings.compact ? compactCSS : '')+`
       body{margin:0;padding:0;display:flow-root;width:${width}px;max-width:none}
       img{max-height:${height-4}px;object-fit:contain}
+      img.chart{max-height:${Math.floor(height*.39)}px}
       table{width:100%;table-layout:fixed}*{overflow-wrap:anywhere}
     `;
     doc.querySelector('style').textContent = rules;
@@ -691,6 +807,16 @@
     await ready;
     const win = frame.contentWindow;
     await win.document.fonts.ready;
+    if (settings.compact) {
+      try {
+        await Promise.all([...win.document.images].map(img=>img.decode()));
+        compactLayout(win.document);
+        if (format==='print') win.document.querySelector('style').textContent += compactCSS;
+      } catch (error) {
+        frame.remove();
+        throw error;
+      }
+    }
     if (format==='pdf') {
       try {
         save(await renderPDF(win.document),name+'.pdf');
