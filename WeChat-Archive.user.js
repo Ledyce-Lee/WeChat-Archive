@@ -1,15 +1,20 @@
 // ==UserScript==
 // @name         微信网页保存助手 · PDF / Markdown / HTML
 // @namespace    local.wechat.archive
-// @version      1.3.0
-// @description  微信公众号文章下载，支持直接保存 PDF、打印、Markdown 媒体包、离线 HTML 和自定义文件名。
+// @version      1.4.1
+// @description  微信公众号文章下载，支持 Alpha派单篇和多选下载、直接保存 PDF、打印、Markdown 媒体包、离线 HTML 和自定义文件名。
 // @homepageURL  https://github.com/Ledyce-Lee/WeChat-Archive
 // @downloadURL  https://raw.githubusercontent.com/Ledyce-Lee/WeChat-Archive/main/WeChat-Archive.user.js
 // @updateURL    https://raw.githubusercontent.com/Ledyce-Lee/WeChat-Archive/main/WeChat-Archive.user.js
 // @grant        GM_getValue
 // @grant        GM_setValue
 // @match        https://mp.weixin.qq.com/*
-// @run-at       document-idle
+// @match        https://alphapai-web.rabyte.cn/reading/social-media/account*
+// @match        https://alphapai-web.rabyte.cn/reading/social-media/detail*
+// @grant        unsafeWindow
+// @grant        GM_openInTab
+// @grant        GM_download
+// @run-at       document-start
 // @noframes
 // @grant        GM_xmlhttpRequest
 // @grant        GM_registerMenuCommand
@@ -20,14 +25,155 @@
 // @connect      weixinbridge.com
 // ==/UserScript==
 
-(function () {
+(async function () {
   'use strict';
+  const alpha = location.hostname === 'alphapai-web.rabyte.cn';
+  const articles = new Map();
+  const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
+  const detail = alpha && location.pathname.endsWith('/detail');
+  const token = location.hash.match(/^#wa=([a-f0-9-]{36})$/)?.[1];
+  let total = 0;
+  let accountId = '';
+  let onList = () => {};
+
+  function articleLink(raw) {
+    try {
+      const url = new URL(raw);
+      if (!['http:', 'https:'].includes(url.protocol) || url.host !== 'mp.weixin.qq.com' ||
+          url.username || url.password) return;
+      url.protocol = 'https:';
+      const params = url.searchParams;
+      let key;
+      if (url.pathname === '/s') {
+        const biz = params.get('__biz');
+        const mid = params.get('mid');
+        const idx = params.get('idx');
+        if (!biz || !/^\d+$/.test(mid) || !/^\d+$/.test(idx) || !params.get('sn')) return;
+        key = [biz, mid, idx].join(':');
+      } else if (/^\/s\/[a-zA-Z0-9_-]+$/.test(url.pathname)) {
+        key = url.pathname;
+      } else return;
+      url.hash = '';
+      return {key, url: webUrl(url.href)};
+    } catch {
+      return;
+    }
+  }
+
+  // 只读取当前公众号主页或详情页自然加载的数据，不保存请求头、正文或登录信息。
+  if (alpha) {
+    const xhr = unsafeWindow.XMLHttpRequest.prototype;
+    const open = xhr.open;
+    xhr.open = function(method, target, ...args) {
+      const path = String(target).split('?')[0];
+      const suffix = detail ? 'detail' : 'account/articles';
+      if (path.endsWith('/reading/social/media/wechat/article/' + suffix)) {
+        this.addEventListener('load', () => {
+          try {
+            const json = this.responseType === 'json' ? this.response : JSON.parse(this.responseText);
+            const id = new URL(location.href).searchParams.get(detail ? 'articleId' : 'id');
+            const list = detail ? [json.data] : json.data?.list;
+            if (!id || !Array.isArray(list)) return;
+            if (accountId !== id) {
+              articles.clear();
+              accountId = id;
+              total = 0;
+            }
+            for (const row of list) {
+              if (!row || (detail ? row.id : row.accountId) !== id) continue;
+              total = detail ? 1 : Number(json.data.total) || 0;
+              const link = articleLink(row.url);
+              if (link) articles.set(link.key, {
+                ...link, title: String(row.title || ''), account: String(row.accountName || ''),
+                date: String(row.publishDate || '').slice(0,10)
+              });
+            }
+            onList();
+          } catch (error) {
+            console.warn('未能读取公众号文章列表', error.message);
+          }
+        }, {once:true});
+      }
+      return open.call(this, method, target, ...args);
+    };
+  }
+
+  if (document.readyState === 'loading') {
+    await new Promise(resolve => document.addEventListener('DOMContentLoaded', resolve, {once:true}));
+  }
+
+  // 只有控制页发起且与当前文章匹配的任务才能自动导出。
+  const active = GM_getValue('wa.active');
+  const isWorker = token && active?.token === token && !alpha && ownsJob(token);
+  const historyKey = (format, key) => 'wa.result.' + format + '.' + key;
+
+  function ownsJob(id) {
+    const job = GM_getValue('wa.active');
+    return job?.token === id && job.expires > Date.now();
+  }
+
+  async function runArticle() {
+    if (!ownsJob(token)) return;
+    let result;
+    let pause = true;
+    try {
+      if (active.key !== articleLink(location.href)?.key) {
+        throw Error('原文发生跳转，请检查文章页后继续。');
+      }
+      for (let attempt = 0; attempt < 30; attempt++) {
+        const body = document.querySelector('#js_content, .rich_media_content');
+        if (body && body.getClientRects().length && getComputedStyle(body).visibility !== 'hidden' &&
+            (body.innerText.trim() || body.querySelector('img,video,audio'))) break;
+        const message = document.body.innerText.slice(0,300);
+        if (/该内容已被发布者删除|此内容因违规无法查看/.test(message)) {
+          pause = false;
+          throw Error('文章已删除或不可用');
+        }
+        if (attempt === 29 || /环境异常|完成验证后即可继续访问|访问过于频繁/.test(message)) {
+          throw Error('正文未就绪或需要验证，请检查文章页');
+        }
+        await wait(500);
+      }
+      if (!ownsJob(token)) return;
+      const warning = await build(active.format, true, downloadArticle);
+      result = {
+        state:active.format === 'pdf' ? '已请求下载' : '完成',
+        note:warning, title:fileInfo().title, finishedAt:Date.now()
+      };
+    } catch (error) {
+      result = {state:'失败', note:error.message, pause};
+    }
+    if (ownsJob(token)) {
+      GM_setValue(historyKey(active.format, active.key), {...result, token});
+      if (result.pause) {
+        host.hidden = false;
+        glass.open = true;
+        status(result.note);
+      }
+    }
+  }
+
+  function downloadArticle(blob, name) {
+    if (!ownsJob(token)) throw Error('任务已停止');
+    // PDF 沿用单篇导出的 download 文件名，避免油猴把 Blob 标识当作文件名。
+    if (active.format === 'pdf') return save(blob, name);
+    return new Promise((resolve, reject) => {
+      GM_download({
+        url:blob, name, saveAs:false, conflictAction:'uniquify',
+        onload:() => resolve(),
+        onerror:e => reject(Error('下载失败，请检查油猴下载权限和文件类型。' + (e?.error || ''))),
+        ontimeout:() => reject(Error('下载超时'))
+      });
+    });
+  }
+
   const host = document.createElement('div');
   host.style.cssText = 'position:fixed;right:16px;bottom:32px;z-index:2147483647';
   const panel = host.attachShadow({mode:'open'});
   const icons = {
     save:'M12 3v12m-5-5 5 5 5-5M4 15v4q0 2 2 2h12q2 0 2-2v-4',
     print:'M6 9V3h12v6M6 17H3V9h18v8h-3M6 14h12v7H6z',
+    palette:'M12 3a9 9 0 1 0 0 18c4 0-2-6 3-6h3c5 0 4-12-6-12ZM7 11h.1M10 7.5h.1M15 8h.1M7.8 15h.1',
     settings:'M3 7h4m4 0h10M3 17h10m4 0h4M7 5h4v4H7zM13 15h4v4h-4z',
     md:'M2 5h20v14H2zM6 15V9l3 3 3-3v6m5-6v6m-2-2 2 2 2-2',
     html:'m7 7-5 5 5 5m10-10 5 5-5 5M14 4l-4 16',
@@ -36,22 +182,24 @@
   function icon(key) {
     return `<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="${icons[key]}"/></svg>`;
   }
-  const themes = {蓝:'#0072ed',青:'#007f83',紫:'#7042d2',莓:'#bd376c',橙:'#bc5015'};
+  const themes = {蓝:'#0065dc',青:'#007777',紫:'#7041cd',莓:'#bb275e',橙:'#b94709'};
   panel.innerHTML = `
     <style>
       :host{all:initial;font:14px/1.45 -apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif;color:#141d2c;color-scheme:light}
       *{box-sizing:border-box}
       .glass{--hair:1px solid #20354b22;--soft:color-mix(in srgb,var(--accent) 7%,transparent);
         position:relative;isolation:isolate;border-radius:32px;
-        background:linear-gradient(140deg,#ffffff68,#ffffff12 43%,var(--soft)),#ffffff52;
+        --tint:color-mix(in srgb,var(--accent) 12%,transparent);
+        background:radial-gradient(ellipse 105% 54% at 100% 0,var(--tint),transparent),
+          radial-gradient(ellipse 95% 47% at 0 100%,var(--tint),transparent),#f6f9ffaa;
         box-shadow:0 18px 54px #0e244028,0 3px 12px #11203b13,0 0 0 .6px #24355821,
           inset 0 1.6px 1px #fff,inset 1px 0 1px #fffd,inset -1px -1px 1px #fffa,inset 0 -3px 9px #ffffff55}
       .glass:before,.glass:after{position:absolute;content:"";inset:0;border-radius:inherit;pointer-events:none;z-index:-1}
-      .glass:before{backdrop-filter:blur(14px) saturate(140%);
+      .glass:before{backdrop-filter:blur(24px) saturate(165%);
         background:linear-gradient(120deg,#ffffff42,transparent 48%,#ffffff19),#ffffff45;
         box-shadow:inset 0 2px 3px #ffffffab,inset 0 -3px 6px #ffffff69,inset 2px 0 7px #ffffff66}
-      @supports(backdrop-filter:url(#glassLens)){.glass:before{backdrop-filter:blur(12px) contrast(78%) brightness(115%) saturate(140%) url(#glassLens)}}
-      .glass:after{padding:1.4px;background:linear-gradient(145deg,white 2%,#fff2 37%,#fff0 55%,white 96%);
+      @supports(backdrop-filter:url(#glassLens)){.glass:before{backdrop-filter:blur(21px) contrast(82%) brightness(114%) saturate(165%) url(#glassLens)}}
+      .glass:after{padding:1.5px;background:linear-gradient(138deg,#fff 3%,#ffffff59 24%,#fff0 42%,#fffb 65%,#fff4 82%,white);
         mask:linear-gradient(black 0 0) content-box,linear-gradient(black 0 0);mask-composite:exclude}
       summary,button,label,select,input{cursor:pointer}
       summary,button,.row,.themes,.options label,.formats{display:flex;align-items:center;gap:9px}
@@ -60,9 +208,9 @@
       .glass>summary{padding:12px 19px;font-size:15px}
       .glass>summary svg:first-child{color:var(--accent);width:21px;height:21px}
       .glass:not([open])>summary svg:last-child,.glass[open]>summary svg:first-child{display:none}
-      .glass[open]>summary{padding:19px 20px 13px 24px;font-size:21px;letter-spacing:-.5px}
-      .glass>summary svg:last-child{margin-left:auto;border-radius:50%;background:#283c5810;width:29px;height:29px;padding:6px;color:#253854}
-      section{width:min(354px,calc(100vw - 32px));max-height:calc(100dvh - 110px);overflow:auto;padding:0 23px 22px;scrollbar-width:thin}
+      .glass[open]>summary{padding:18px 18px 10px 22px;font-size:21px;letter-spacing:-.5px}
+      .glass>summary svg:last-child{margin-left:auto;border-radius:50%;background:#ffffff87;box-shadow:inset 0 1px 1px white,0 2px 5px #14203c14;width:31px;height:31px;padding:7px;color:#253854}
+      section{width:min(372px,calc(100vw - 32px));max-height:calc(100dvh - 110px);overflow:auto;padding:0 23px 22px;scrollbar-width:thin}
       .row{justify-content:space-between;min-height:38px}
       button,select{color:inherit;font:inherit;background:none;border:0}
       select{appearance:none;padding:3px 17px 3px 0;text-align:right;color:#32445a;
@@ -70,23 +218,35 @@
           linear-gradient(-45deg,transparent 47%,currentColor 50% 65%,transparent 68%) right center/6px 6px no-repeat}
       input{accent-color:var(--accent);margin:0}
       .themes{gap:13px;padding-right:5px}
-      .themes input{appearance:none;width:18px;height:18px;border-radius:50%;background:radial-gradient(circle at 35% 18%,#fff8,transparent 55%),var(--dot);box-shadow:inset 0 1px 2px #fff9,0 .5px 1px #11223844}
+      .themes input{appearance:none;width:20px;height:20px;border-radius:50%;
+        background:radial-gradient(ellipse 65% 46% at 35% 18%,#fff9,transparent),linear-gradient(145deg,#fff3,transparent 55%),var(--dot);
+        box-shadow:inset 0 1px 2px #fffb,inset 0 -2px 3px #11223826,0 2px 4px #11223820;transition:transform .18s}
+      .themes input:hover{transform:scale(1.09)}
       .themes input:checked{outline:2px solid var(--dot);outline-offset:2px}
       .themes input:focus-visible{box-shadow:0 0 0 6px #fff}
-      .card{border-top:var(--hair);padding-top:14px;margin-top:12px}
+      .card,.settings[open]{background:#ffffff66;box-shadow:inset 0 1px 1px #fffd,0 1px 4px #16355f0a;
+        padding:14px 16px;border-radius:21px;margin-top:10px}
+      .preferences .card{background:none;box-shadow:none;margin:0;padding:0}
+      .preferences strong{display:none}
       .options{display:grid;grid-template-columns:1fr 1fr;gap:12px 16px;margin:12px 0}
-      .options input{appearance:none;display:grid;place-items:center;width:19px;height:19px;border:1.2px solid #425c7a66;border-radius:50%;background:#fff2}
-      .options input:checked{background:var(--accent);border-color:transparent}
-      .options input:checked:after{content:"";width:4px;height:9px;border:solid white;border-width:0 2px 2px 0;transform:translateY(-1px) rotate(45deg)}
+      :is(.options,.item) input{appearance:none;display:grid;place-items:center;width:19px;height:19px;border:1.2px solid #425c7a66;border-radius:50%;background:#fff2}
+      :is(.options,.item) input:checked{background:var(--accent);border-color:transparent}
+      :is(.options,.item) input:checked:after{content:"";width:4px;height:9px;border:solid white;border-width:0 2px 2px 0;transform:translateY(-1px) rotate(45deg)}
       small,output{display:block;color:#394b63;overflow-wrap:anywhere;font-size:12px;line-height:1.55}
       .formats{margin:18px 0 0;padding:3px;gap:0;border-radius:22px;background:#192c4712;box-shadow:inset 0 1px 2px #1e375411,0 1px 1px #fffa}
       .formats label{flex:1;text-align:center;font-size:13px;font-weight:550;border-radius:20px;padding:7px 3px;position:relative}
       .formats label:nth-child(2){flex:1.45}
       .formats input{position:absolute;inset:0;opacity:0;width:100%;height:100%}
-      .formats label:has(:checked){background:#ffffffce;box-shadow:0 1px 5px #12243a24,inset 0 1px 1px #fff}
+      .formats label:has(:checked){color:var(--accent);background:linear-gradient(180deg,white,#ffffffca);box-shadow:0 1px 5px #12243a24,inset 0 1px 1px #fff}
       .formats label:has(:focus-visible){outline:2px solid var(--accent)}
       .settings{margin-top:15px}
-      .settings summary{font-weight:500}
+      .settings summary{font-weight:500;min-height:28px}
+      .settings summary svg{color:var(--accent)}
+      .glass:not([open])>summary{background:var(--soft);border-radius:inherit}
+      .glass>summary:hover svg:last-child{background:white}
+      .glass[open] section{overscroll-behavior:contain}
+      .glass[open] .formats:has(+.preferences){margin-top:6px}
+      @media(prefers-reduced-motion:reduce){button,.themes input{transition:none!important}}
       .settings summary:after{content:"";width:7px;height:7px;border:solid currentColor;border-width:0 1.6px 1.6px 0;transform:rotate(45deg);margin:-4px 5px 0 auto}
       .settings[open] summary:after{transform:rotate(225deg);margin-top:4px}
       .settings[open] summary{margin-bottom:7px}
@@ -97,10 +257,10 @@
       .actions{display:flex;gap:10px;margin-top:18px}
       button{flex:1;justify-content:center;height:44px;font-weight:600;border-radius:24px;transition:transform .18s;
         background:linear-gradient(135deg,#fffa,#ffffff40);box-shadow:inset 0 1px 2px #fff,0 2px 6px #17304d19,0 0 0 .5px #20344e14}
-      button.primary{color:white;background:linear-gradient(170deg,#fff3,transparent 64%),var(--accent);
+      button.primary{color:white;background:linear-gradient(175deg,#fff2,transparent 48%,#00153714),var(--accent);
         box-shadow:inset 0 1.5px 2px #fffa,inset 0 -1px 2px #081d4b30,0 4px 12px color-mix(in srgb,var(--accent) 24%,transparent)}
-      button:hover{transform:translateY(-1px);filter:brightness(1.05)}
-      button:active{transform:scale(.97)}
+      button:enabled:hover{transform:translateY(-1px);filter:brightness(1.05)}
+      button:enabled:active{transform:scale(.97)}
       button:disabled{opacity:.55;cursor:progress}
       output:not(:empty){padding:10px 3px 0}
       [hidden]{display:none!important}
@@ -180,7 +340,7 @@
   for (const option of panel.querySelectorAll('[name=format]')) {
     option.onchange = () => {
       const format = option.value;
-      panel.querySelector('.settings').hidden = format!=='pdf';
+      panel.querySelector('.settings:not(.preferences)').hidden = format!=='pdf';
       panel.querySelector('[value=print]').hidden = format!=='pdf';
       saveButton.value = format;
       saveButton.lastChild.textContent = {pdf:'保存 PDF',md:'保存 Markdown 媒体包 (.zip)',html:'保存离线 HTML'}[format];
@@ -219,7 +379,9 @@
 
   const fields = [...panel.querySelectorAll('input[type=checkbox]')];
   for (const field of fields) {
-    field.checked = GM_getValue('filename_'+field.id,field.id!=='author');
+    field.checked = isWorker && active.filenameFields
+      ? active.filenameFields.includes(field.id)
+      : GM_getValue('filename_'+field.id,field.id!=='author');
   }
   if (!fields.some(field=>field.checked)) panel.querySelector('#title').checked = true;
 
@@ -250,13 +412,13 @@
   }
 
   function fileInfo() {
-    const title = document.querySelector('#activity-name')?.innerText.trim() || document.title || '';
+    const title = document.querySelector('#activity-name')?.innerText.trim() || (isWorker && active.title) || document.title || '';
     const account = document.querySelector('#js_name')?.textContent.trim() ||
-      document.querySelector('.rich_media_meta_nickname')?.innerText.trim() || '';
+      document.querySelector('.rich_media_meta_nickname')?.innerText.trim() || (isWorker && active.account) || '';
     const author = document.querySelector('#js_author_name')?.textContent.trim() ||
       document.querySelector('meta[name="author"]')?.content.trim() || '';
     const values = {account,author,title};
-    if (panel.querySelector('#date').checked) values.date = publicationDate();
+    if (panel.querySelector('#date').checked) values.date = publicationDate() || (isWorker && active.date?.replaceAll('-','')) || '';
     const parts = fields.filter(field=>field.checked).map(field=>values[field.id]);
     const safe = parts.map(value => value.replace(/[\\/:*?"<>|\x00-\x1f]/g,'_')
       .replace(/\s+/g,' ').trim().replace(/[. ]+$/,'')).filter(Boolean).join('-');
@@ -382,7 +544,7 @@
       img,tr{break-inside:avoid}h1,h2,h3{break-after:avoid}}
   `;
 
-  async function build(format, articleOnly) {
+  async function build(format, articleOnly, writeFile = save) {
     const content = document.querySelector('#js_content') || document.querySelector('article,.rich_media_content');
     if (/captcha/.test(location.pathname) || (!content && /环境异常|完成验证后即可继续访问|该内容已被发布者删除/.test(document.body.innerText.slice(0,300)))) {
       throw Error('当前未显示文章，请等微信验证通过、正文出现后再保存。');
@@ -392,6 +554,7 @@
     const {title,name} = fileInfo();
     if (!name) throw Error("未找到所选信息，请换选其他文件名字段。");
     const pageUrl = new URL(location.href);
+    if (token) pageUrl.hash = '';
     if (pageUrl.pathname==='/s' && pageUrl.searchParams.has('sn')) {
       for (const key of [...pageUrl.searchParams.keys()]) {
         if (!['__biz','mid','idx','sn'].includes(key)) pageUrl.searchParams.delete(key);
@@ -543,13 +706,14 @@
         '!['+img.alt.replace(/[\[\]\n]/g,' ')+']('+img.getAttribute('src')+')'});
       zip.file(name+'.md',convert.turndown(doc.body)+'\n');
       status('正在打包…');
-      save(await zip.generateAsync({type:'blob'}),name+'.zip');
+      await writeFile(await zip.generateAsync({type:'blob'}),name+'.zip');
     } else {
       const html = '<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta http-equiv="Content-Security-Policy" content="default-src \'none\'; img-src data:; style-src \'unsafe-inline\'">'+doc.head.innerHTML+'</head>'+doc.body.outerHTML+'</html>';
-      if (format==='pdf' || format==='print') await exportPDF(html,name,format);
-      else save(new Blob([html],{type:'text/html;charset=utf-8'}),name+'.html');
+      if (format==='pdf' || format==='print') await exportPDF(html,name,format,writeFile);
+      else await writeFile(new Blob([html],{type:'text/html;charset=utf-8'}),name+'.html');
     }
     status((format==='print'?'打印时请选择“另存为 PDF”。':'已请求下载。')+warning);
+    return warning;
   }
 
   function save(blob,name) {
@@ -798,7 +962,7 @@
     return imagePDF(pages,canvas.width,canvas.height,margin);
   }
 
-  async function exportPDF(html,name,format) {
+  async function exportPDF(html,name,format,writeFile) {
     const frame = document.createElement('iframe');
     frame.style.cssText='position:fixed;left:-2000px;top:0;width:800px;height:900px;border:0';
     const ready = new Promise(resolve=>{frame.onload=resolve;});
@@ -819,7 +983,7 @@
     }
     if (format==='pdf') {
       try {
-        save(await renderPDF(win.document),name+'.pdf');
+        await writeFile(await renderPDF(win.document),name+'.pdf');
       } finally {
         frame.remove();
       }
@@ -837,14 +1001,288 @@
     setTimeout(()=>frame.remove(),300000);
   }
 
-  for (const button of panel.querySelectorAll('button')) {
+  for (const button of panel.querySelectorAll('.actions button')) {
     button.onclick = async () => {
-      for (const b of panel.querySelectorAll('button,select,input')) b.disabled=true;
+      const controls = panel.querySelectorAll('button:enabled,select:enabled,input:enabled,textarea:enabled');
+      for (const control of controls) control.disabled = true;
       status('正在整理页面…');
       try { await build(button.value,panel.querySelector('select').value==='article'); }
       catch (error) { status('保存失败。'+error.message); console.error(error); }
-      finally { for (const b of panel.querySelectorAll('button,select,input')) b.disabled=false; }
+      finally { for (const control of controls) control.disabled = false; }
     };
+  }
+
+  if (isWorker) {
+    host.hidden = true;
+    // 等待文件末尾的内置依赖初始化完成。
+    queueMicrotask(runArticle);
+  } else {
+    setupQueue();
+  }
+
+  function setupQueue() {
+    const limit = 10;
+    const chosen = new Set();
+    let running = false;
+    let stopping = false;
+    const batch = document.createElement('div');
+    batch.id = 'batch';
+    batch.innerHTML = `
+      <style>
+        #batch {margin-top:14px}
+        #batch button {height:38px;font-size:13px}
+        #batch .actions {margin-top:10px}
+        #batch .line {display:flex;align-items:center;justify-content:space-between;gap:8px;margin:10px 0}
+        #batch textarea,#batch input:not([type=checkbox]) {font:inherit;color:inherit;border:var(--hair);border-radius:10px;background:#ffffffab;padding:7px;min-width:0;cursor:text}
+        #batch textarea,#batch input[type=search] {width:100%;font-size:13px}
+        #batch textarea {resize:vertical}
+        #batch input[type=number] {width:64px}
+        #batch input[type=checkbox] {flex:none;accent-color:var(--accent);margin:3px 0}
+        #batch .items {max-height:min(32vh,290px);overflow:auto;overscroll-behavior:contain;scrollbar-width:thin;border-radius:18px;background:#ffffff73}
+        #batch .item:first-child {border-top:none}
+        #batch .item:hover {background:#fffa}
+        #batch .item:has(:disabled:not(:checked)) {opacity:.6;cursor:default}
+        #batch input:focus-visible,#batch textarea:focus-visible {outline:2px solid var(--accent);outline-offset:-2px}
+        #batch input[type=search] {border-radius:20px;padding:9px 14px;background:#ffffff85}
+        #batch .primary:disabled {background:#273a5317;color:#51627a;opacity:1;box-shadow:inset 0 1px 2px #18324e0a}
+        #batch .primary {height:42px;font-size:14px}
+        #batch .item {display:flex;gap:9px;align-items:flex-start;padding:10px 13px;border-top:var(--hair);font-size:13px;overflow-wrap:anywhere}
+        #batch .item:has(:checked) {background:var(--soft)}
+        #batch small {margin:3px 0}
+        #batch .item small {color:#536681}
+        #batch button:disabled {cursor:default}
+        #batch .result {white-space:pre-line;max-height:140px;overflow:auto}
+        #batch .link {color:var(--accent);box-shadow:none;background:none;flex:none;height:auto;padding:3px}
+      </style>
+      <button class="link" id="expand">批量下载</button>
+      <div id="tools">
+        <div id="paste">
+          <textarea rows="3" aria-label="微信文章链接" placeholder="每行粘贴一个微信文章链接，最多10篇"></textarea>
+          <button class="link" id="import">导入链接</button>
+        </div>
+        <small id="source"></small>
+        <input type="search" placeholder="搜索已加载的文章" aria-label="搜索文章">
+        <div class="line" id="selection"><span></span><button class="link" id="clear">清空选择</button></div>
+        <div class="items"></div>
+        <label class="line" id="delay">每篇间隔（秒，浮动±0.5）<input type="number" min="1" max="3600" value="3"></label>
+        <div class="actions">
+          <button id="start" class="primary"></button>
+          <button id="stop" hidden>暂停</button>
+        </div>
+        <small class="result" role="status"></small>
+        <button class="link" id="resume" hidden>继续上次未完成的任务</button>
+      </div>`;
+    glass.querySelector('section').append(batch);
+    const get = selector => batch.querySelector(selector);
+    const format = () => panel.querySelector('[name=format]:checked').value;
+    function report(message) {
+      const result = get('.result');
+      result.textContent = message;
+      result.scrollTop = result.scrollHeight;
+    }
+    const delay = get('input[type=number]');
+    delay.required = true;
+    // 旧版也会自动保存默认的15秒，无法区分用户手选的相同值。
+    const oldInterval = GM_getValue('wa.interval',3);
+    delay.value = GM_getValue('wa.intervalSeconds', oldInterval === 15 ? 3 : oldInterval);
+    get('#expand').hidden = alpha;
+    get('#paste').hidden = alpha;
+    get('#tools').hidden = !alpha;
+    get('#expand').onclick = () => {
+      get('#tools').hidden = !get('#tools').hidden;
+      if (!get('#tools').hidden) get('#tools').scrollIntoView({block:'nearest'});
+    };
+    if (alpha) {
+      glass.querySelector('summary').childNodes[1].textContent = detail ? '下载文章' : '选择文章';
+      glass.querySelector('label.row').hidden = true;
+      glass.querySelector('.actions').hidden = true;
+      glass.querySelector('.card small').hidden = true;
+      const options = document.createElement('details');
+      options.className = 'settings preferences';
+      options.innerHTML = '<summary>'+icon('palette')+'文件名与主题</summary>';
+      options.append(glass.querySelector('.card'), glass.querySelector('.row'));
+      glass.querySelector('.formats').after(options);
+    }
+    const search = get('input[type=search]');
+    search.hidden = detail || !alpha;
+    get('#selection').hidden = detail;
+    get('#delay').hidden = detail;
+
+    function updateCount() {
+      get('#selection span').textContent = '已选 ' + chosen.size + ' / ' + limit;
+      get('#clear').disabled = running || !chosen.size;
+      get('#start').disabled = running || !chosen.size;
+      const label = {pdf:'PDF', md:'Markdown', html:'HTML'}[format()];
+      get('#start').textContent = detail ? '下载 ' + label : '下载所选 · ' + label;
+      for (const box of batch.querySelectorAll('.item input')) {
+        box.disabled = running || (!box.checked && chosen.size >= limit);
+      }
+    }
+
+    function draw() {
+      if (detail) {
+        chosen.clear();
+        for (const key of articles.keys()) chosen.add(key);
+      }
+      const first = articles.values().next().value;
+      if (alpha && !first) {
+        get('#source').textContent = '等待读取微信链接。若文章已显示，请刷新页面。';
+      } else if (alpha && !detail) {
+        get('#source').textContent = first.account + ' · 已加载 ' + articles.size + ' 篇，平台收录 ' + total + ' 篇';
+      } else get('#source').textContent = '';
+      const rows = document.createDocumentFragment();
+      const query = search.value.trim().toLowerCase();
+      for (const item of articles.values()) {
+        if (query && ![item.title,item.date].join(' ').toLowerCase().includes(query)) continue;
+        const row = document.createElement('label');
+        row.className = 'item';
+        if (!detail) {
+          const box = document.createElement('input');
+          box.type = 'checkbox';
+          box.checked = chosen.has(item.key);
+          box.onchange = () => {
+            if (box.checked) chosen.add(item.key);
+            else chosen.delete(item.key);
+            updateCount();
+          };
+          row.append(box);
+        }
+        const previous = GM_getValue(historyKey(format(),item.key));
+        const text = document.createElement('span');
+        text.textContent = item.title || previous?.title || item.url;
+        const note = document.createElement('small');
+        note.textContent = [item.date,previous?.state,previous?.note].filter(Boolean).join(' · ');
+        text.append(note);
+        row.append(text);
+        rows.append(row);
+      }
+      get('.items').replaceChildren(rows);
+      get('#resume').hidden = running || !GM_getValue('wa.pending')?.items.length;
+      updateCount();
+    }
+
+    onList = () => {
+      for (const key of chosen) if (!articles.has(key)) chosen.delete(key);
+      draw();
+    };
+    search.oninput = draw;
+    glass.querySelector('.formats').addEventListener('change',draw);
+    glass.addEventListener('toggle',draw);
+    get('#clear').onclick = () => { chosen.clear(); draw(); };
+    get('#import').onclick = () => {
+      articles.clear();
+      chosen.clear();
+      let rejected = 0;
+      for (const line of get('textarea').value.trim().split(/\s+/)) {
+        const item = articleLink(line);
+        if (!item || articles.size >= limit) { rejected++; continue; }
+        articles.set(item.key,item);
+        chosen.add(item.key);
+      }
+      report(rejected ? '未导入 ' + rejected + ' 条无效或超出上限的链接。' : '');
+      draw();
+    };
+    get('#stop').onclick = () => {
+      stopping = true;
+      get('#stop').disabled = true;
+      report('当前文章处理结束后暂停。');
+    };
+    get('#start').onclick = () => {
+      if (!detail && !delay.reportValidity()) return;
+      const items = [...chosen].map(key => articles.get(key)).filter(Boolean);
+      if (!items.length || items.length > limit) return;
+      if (alpha && accountId !== new URL(location.href).searchParams.get(detail ? 'articleId' : 'id')) {
+        report('页面已切换，请刷新后重新选择。');
+        return;
+      }
+      if (GM_getValue('wa.pending')?.items.length && !confirm('开始新任务会替换上次未完成的队列，继续吗？')) return;
+      if (!detail) GM_setValue('wa.intervalSeconds',Number(delay.value));
+      run({items, format:format(), interval:Number(delay.value)});
+    };
+    get('#resume').onclick = () => {
+      const task = GM_getValue('wa.pending');
+      if (task?.items.length && confirm('继续下载 ' + task.items.length + ' 篇 ' + task.format.toUpperCase() + '？\n' +
+        task.items.map(item => item.title || item.url).join('\n'))) run(task);
+    };
+    draw();
+
+    async function run(task) {
+      if (running) return;
+      if (GM_getValue('wa.active')?.expires > Date.now()) {
+        report('另一个任务正在运行。若页面已关闭，请稍后再试。');
+        return;
+      }
+      running = true;
+      stopping = false;
+      const controls = glass.querySelectorAll('button:enabled,input:enabled,select:enabled,textarea:enabled');
+      controls.forEach(el => { el.disabled = true; });
+      get('#stop').hidden = task.items.length === 1;
+      get('#stop').disabled = false;
+      get('#resume').hidden = true;
+      const messages = [];
+      const count = task.items.length;
+      let id;
+      try {
+        task.filenameFields ??= fields.filter(field => field.checked).map(field => field.id);
+        GM_setValue('wa.pending',task);
+        while (task.items.length && !stopping) {
+          const item = task.items[0];
+          const index = count - task.items.length + 1;
+          id = crypto.randomUUID();
+          const job = {
+            token:id, key:item.key, format:task.format, expires:Date.now()+180000,
+            filenameFields:task.filenameFields, title:item.title, account:item.account, date:item.date
+          };
+          GM_setValue('wa.active',job);
+          report([...messages, '正在下载 ' + index + ' / ' + count + ' · ' + (item.title || item.url)].join('\n'));
+          if (index === 1) await wait(200);
+          if (!ownsJob(id)) throw Error('其他页面正在下载。');
+          const tab = GM_openInTab(item.url + '#wa=' + id, {active:false, setParent:true});
+          let result;
+          while (ownsJob(id)) {
+            await wait(500);
+            result = GM_getValue(historyKey(task.format,item.key));
+            if (result?.token === id) break;
+            if (tab.closed) throw Error('文章页已关闭，任务暂停。');
+          }
+          if (result?.token !== id || !ownsJob(id)) throw Error('未收到下载确认，请检查原文页和下载记录。');
+          messages.push(index + '. ' + result.state + ' · ' + (result.title || item.title || item.url) +
+            (result.note ? ' · ' + result.note : ''));
+          if (result.pause) break;
+          task.items.shift();
+          GM_setValue('wa.pending',task);
+          // 给 Chrome 留出接收 Blob 下载的时间再关闭文章页，计入篇间等待。
+          if (task.format === 'pdf' && result.finishedAt) {
+            await wait(Math.max(0, result.finishedAt + 800 - Date.now()));
+          }
+          tab.close();
+          chosen.delete(item.key);
+          if (!task.items.length || stopping) break;
+          id = crypto.randomUUID();
+          job.token = id;
+          const jitterMs = Math.round(Math.random() * 1000) - 500;
+          const nextStart = (result.finishedAt ?? Date.now()) + task.interval * 1000 + jitterMs;
+          job.expires = nextStart + 180000;
+          GM_setValue('wa.active',job);
+          while (!stopping && Date.now() < nextStart) {
+            const remaining = nextStart - Date.now();
+            report([...messages,(remaining / 1000).toFixed(1) + ' 秒后继续'].join('\n'));
+            await wait(Math.min(500, remaining));
+            if (!ownsJob(id)) throw Error('任务已过期，请继续未完成的任务。');
+          }
+        }
+      } catch (error) {
+        messages.push(error.message);
+      } finally {
+        if (id && GM_getValue('wa.active')?.token === id) GM_setValue('wa.active',null);
+        running = false;
+        controls.forEach(el => { el.disabled = false; });
+        get('#stop').hidden = true;
+        if (task.items.length) messages.push('已暂停，剩余 ' + task.items.length + ' 篇。');
+        report(messages.join('\n'));
+        draw();
+      }
+    }
   }
 
   // 下方为内置依赖，安装和使用时无需从 CDN 加载脚本。
