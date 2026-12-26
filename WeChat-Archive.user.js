@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         微信网页保存助手 · PDF / Markdown / HTML
 // @namespace    local.wechat.archive
-// @version      1.6.0
+// @version      1.6.1
 // @description  微信公众号文章下载，支持 Alpha派单篇和多选下载、直接保存 PDF、打印、Markdown 媒体包、离线 HTML 和自定义文件名。
 // @homepageURL  https://github.com/Ledyce-Lee/WeChat-Archive
 // @downloadURL  https://raw.githubusercontent.com/Ledyce-Lee/WeChat-Archive/main/WeChat-Archive.user.js
@@ -158,8 +158,8 @@
     let pause = true;
     let verifying = false;
     try {
-      const started = Date.now();
-      let verificationSince = 0;
+      let loadingSince = Date.now();
+      let verificationSince = null;
       let mismatchSince = 0;
       while (waitingForBody && ownsJob(token)) {
         const now = Date.now();
@@ -168,6 +168,7 @@
           (body.innerText.trim() || body.querySelector('img,video,audio'));
         if (ready && matchesArticle(active)) break;
         if (ready) {
+          verificationSince = null;
           if (verifying) {
             verifying = false;
             status('正在核对文章');
@@ -180,9 +181,12 @@
         mismatchSince = 0;
         const message = document.body.innerText.slice(0,300);
         const needsCheck = /captcha/i.test(location.pathname) || /环境异常|完成验证|验证码/.test(message);
-        if (!needsCheck && verifying) {
-          verifying = false;
-          status('正在等待正文加载…');
+        if (!needsCheck) {
+          verificationSince = null;
+          if (verifying) {
+            verifying = false;
+            status('正在等待正文加载…');
+          }
         }
         if (/该内容已被发布者删除|此内容因违规无法查看/.test(message)) {
           pause = false;
@@ -190,8 +194,12 @@
         }
         if (/访问过于频繁/.test(message)) throw Error('微信提示访问过于频繁，请稍后再试。');
         if (needsCheck) {
-          if (!verifying) {
+          // 微信可能短暂显示验证页，只在连续检测到提示后通知控制页。
+          if (verificationSince === null) {
             verificationSince = now;
+            loadingSince = now;
+          }
+          if (!verifying && now - verificationSince >= 1000) {
             verifying = true;
             status('请切换到微信原文页手动验证', true);
           }
@@ -212,7 +220,7 @@
           if (now - verificationSince >= 15000) {
             throw Error('请在微信原文页手动完成验证，再从该页的下载面板继续。');
           }
-        } else if (now - Math.max(started,verificationSince) >= 15000) {
+        } else if (now - loadingSince >= 15000) {
           result = {state:'失败', note:'正文未就绪，请检查微信原文页。', pause:true, loadFailed:true};
           break;
         }
@@ -281,6 +289,7 @@
     file:'M14 2H5v20h14V7l-5-5Zm0 0v6h5M8 12h8m-8 4h6',
     bell:'M18 8a6 6 0 0 0-12 0c0 6-3 7-3 9h18c0-2-3-3-3-9M10 20a2.2 2.2 0 0 0 4 0',
     check:'M5 12l4.5 4.5L19 7',
+    chevron:'m5 9 7 7 7-7',
     gear:'M10 2h4l.6 2.7 2 .9 2.4-1.4 2.8 2.8-1.4 2.4.9 2 2.7.6v4l-2.7.6-.9 2 1.4 2.4-2.8 2.8-2.4-1.4-2 .9L14 26h-4l-.6-2.7-2-.9L5 23.8 2.2 21l1.4-2.4-.9-2L0 16v-4l2.7-.6.9-2L2.2 7 5 4.2l2.4 1.4 2-.9L10 2ZM16 14a4 4 0 1 1-8 0 4 4 0 0 1 8 0Z',
     settings:'M3 7h4m4 0h10M3 17h10m4 0h4M7 5h4v4H7zM13 15h4v4h-4z',
     md:'M2 5h20v14H2zM6 15V9l3 3 3-3v6m5-6v6m-2-2 2 2 2-2',
@@ -340,8 +349,16 @@
       #scriptSettings .row{min-height:44px;font-size:13px;gap:6px}
       #scriptSettings .row + .row{border-top:var(--hair)}
       #scriptSettings .card{padding:5px 15px}
-      #scriptSettings input[type=number]{font:inherit;font-variant-numeric:tabular-nums;width:74px;min-width:0;height:30px;
-        background:#ffffffb3;border:var(--hair);border-radius:10px;text-align:center;color:var(--accent);cursor:text}
+      #scriptSettings input[type=number]{
+        appearance:textfield;flex:none;width:48px;height:28px;padding:0 4px;border:0;border-radius:14px;
+        font:inherit;font-weight:600;font-variant-numeric:tabular-nums;line-height:28px;text-align:center;
+        color:var(--accent);cursor:text;background:linear-gradient(160deg,#ffffffcf,#ffffff40),var(--soft);
+        box-shadow:inset 0 1px 1px #fff,inset 0 -1px 2px #254d7310,0 1px 4px #17304d12;
+        transition:box-shadow .15s}
+      #scriptSettings input[type=number]::-webkit-inner-spin-button,
+      #scriptSettings input[type=number]::-webkit-outer-spin-button{appearance:none;margin:0}
+      #scriptSettings input[type=number]:hover{box-shadow:inset 0 1px 1px white,0 0 0 2px var(--soft)}
+      #scriptSettings input[type=number]:focus{outline:2px solid var(--accent);outline-offset:1px;background:#ffffffdb}
       #scriptSettings .switch{appearance:none;width:38px;height:23px;border-radius:22px;padding:2px;background:#bdc6d1;transition:background .16s}
       #scriptSettings .switch:before{content:"";display:block;background:white;width:19px;height:19px;border-radius:50%;box-shadow:0 1px 4px #17304d44;transition:transform .18s}
       #scriptSettings .switch:checked{background:var(--accent)}
@@ -363,6 +380,7 @@
       #resetPosition{height:30px;flex:none;padding:0 13px;color:var(--accent);font-size:13px}
       section{width:min(373px,calc(100vw - 32px));max-height:calc(100dvh - 102px);overflow:auto;
         padding:0 23px 22px;scrollbar-width:thin;overscroll-behavior:contain}
+      .library section,.glass.editing section,section:has(#tools:not([hidden]) #paste:not([hidden])){height:570px}
       .row{justify-content:space-between;min-height:38px}
       button,select{color:inherit;font:inherit;background:none;border:0}
       select{appearance:none;padding:3px 17px 3px 0;text-align:right;color:#32445a;
@@ -425,7 +443,7 @@
       [hidden]{display:none!important}
       @media(prefers-reduced-transparency:reduce){.glass{background:#f5f8fd;backdrop-filter:none}.glass:before{display:none}}
     </style>
-    <details class="glass">
+    <details class="glass${alpha && !detail ? ' library' : ''}">
     <summary class="launcher">${icon('save')}<span></span>${icon('close')}</summary>
     <button id="gear" aria-label="脚本设置" title="脚本设置" aria-controls="scriptSettings" aria-expanded="false">${icon('gear')}${icon('check')}</button>
     <section>
@@ -516,6 +534,9 @@
     glass.querySelector('section').scrollTop = 0;
   }
   gear.onclick = () => showSettings(preferences.hidden);
+  preferences.addEventListener('toggle', event => {
+    if (event.target.open && !preferences.hidden) event.target.scrollIntoView({block:'nearest'});
+  }, true);
   glass.addEventListener('toggle', () => {
     launcher.title = glass.open ? '收起面板' : action + '（可拖动）';
     launcher.setAttribute('aria-label', glass.open ? '收起面板' : action);
@@ -1425,16 +1446,28 @@
     batch.innerHTML = `
       <style>
         #batch {margin-top:14px}
+        /* 公众号主页固定外框和操作栏，列表使用剩余空间。 */
+        .library:not(.editing) section,.library #batch,.library #tools{display:flex;flex-direction:column}
+        .library section>*,.library #tools>*{flex:none}
+        .library section #batch,.library #tools{flex:1 0 0;min-height:min-content}
+        .library #tools .items{flex:1 0 80px;max-height:none}
+        .library #tools .item{height:80px}
+        .library #tools .actions{margin-top:12px}
         #batch #source:not(:empty){margin:0 2px 9px;color:#53657c;font-size:12px}
         #selection span{font-weight:600;font-variant-numeric:tabular-nums}
         #selection.over span{color:#a33926}
         #batch #task{border-radius:16px;background:#ffffffa6;padding:10px 13px;margin-top:12px;box-shadow:inset 0 1px 1px #fff}
         #task summary{min-height:22px;color:var(--accent);font-size:13px;justify-content:space-between}
-        #task summary:after{content:'明细 ﹀';color:#54677e;font-weight:500;font-size:12px}
-        #task details[open] summary:after{content:'收起 ︿'}
+        #task summary svg{flex:none;color:#54677e;transition:transform .18s ease}
+        #task details[open] summary svg{transform:rotate(180deg)}
+        #task summary:hover svg{color:var(--accent)}
+        #task details[open] + .current{display:none}
         #task .current{font-size:13px;overflow-wrap:anywhere;white-space:pre-line}
         #task .current:not(:empty){padding-top:5px}
+        #task:has(progress:not([hidden])) .current{height:44px}
+        #task .current span{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
         #task .result{border-top:var(--hair);padding-top:6px;margin-top:6px}
+        #task:has(progress:not([hidden])) .result{height:84px}
         #task progress{display:block;width:100%;height:5px;appearance:none;margin-top:9px}
         #task progress::-webkit-progress-bar{background:#132e4814;border-radius:6px}
         #task progress::-webkit-progress-value{background:var(--accent);border-radius:6px}
@@ -1449,13 +1482,9 @@
         #batch input[type=checkbox] {flex:none;accent-color:var(--accent);margin:3px 0}
         #batch .items{max-height:304px;overflow:auto;overscroll-behavior:contain;
           scrollbar-width:thin;border-radius:18px;background:#ffffff9e;scroll-snap-type:y proximity}
-        #batch .items:empty{display:none}
-        #batch:has(#task:not([hidden])) .items{max-height:228px}
-        @media(max-height:689px){
-          #batch .items{max-height:228px}
-          #batch:has(#task:not([hidden])) .items{max-height:152px}
-        }
-        @media(max-height:589px){#batch .items{max-height:152px}}
+        .glass:not(.library) #batch .items:empty{display:none}
+        .library #batch input[type=search]:not(:placeholder-shown) ~ .items:empty:before{
+          content:"没有匹配的文章";display:block;text-align:center;padding:24px 0;color:#536681}
         #batch .item:first-child {border-top:none}
         #batch .item:hover {background:#fffa}
         #batch .item:has(:disabled:not(:checked)) {opacity:.6;cursor:default}
@@ -1473,7 +1502,7 @@
         #batch .line + .items{box-shadow:inset 0 1px 2px #1432500d}
         #batch .item small {color:#536681}
         #batch button:disabled {cursor:default}
-        #batch .result {white-space:pre-line;max-height:140px;overflow:auto}
+        #batch .result {white-space:pre-line;max-height:104px;overflow:auto;overscroll-behavior:contain}
         #batch .link {color:var(--accent);box-shadow:none;background:none;flex:none;height:auto;padding:3px}
       </style>
       <button class="link" id="resumeHere" hidden>从本页继续下载</button>
@@ -1488,7 +1517,7 @@
         <div class="line" id="selection"><span></span><button class="link" id="clear">清空选择</button></div>
         <div class="items"></div>
         <div id="task" hidden>
-          <details><summary>下载记录</summary><small class="result"></small></details>
+          <details><summary title="下载明细"><span>下载记录</span>${icon('chevron')}</summary><small class="result"></small></details>
           <div class="current" role="status"></div>
           <progress aria-label="任务进度" hidden></progress>
         </div>
@@ -1504,7 +1533,7 @@
     const format = () => saveButton.value;
     const taskCard = get('#task');
     const meter = get('#task progress');
-    const taskTitle = get('#task summary');
+    const taskTitle = get('#task summary span');
     const notice = glass.querySelector('.notice');
     function showVerification(show) {
       notice.hidden = !show;
@@ -1516,7 +1545,16 @@
       const result = get('.result');
       result.textContent = message;
       result.scrollTop = result.scrollHeight;
-      get('.current').textContent = current;
+      const summary = get('.current');
+      if (meter.hidden) {
+        summary.textContent = current;
+      } else {
+        summary.replaceChildren(...current.split('\n').map(line => {
+          const row = document.createElement('span');
+          row.title = row.textContent = line;
+          return row;
+        }));
+      }
     }
     function updateLimit() {
       get('textarea').placeholder = '每行一个微信文章链接，最多' + limit + '篇';
