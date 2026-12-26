@@ -1,4 +1,4 @@
-# 微信网页保存助手 · WeChat Archive
+# 微信文章保存助手 · WeChat Article Archiver
 
 **仅供个人研究使用，不得用于爬虫、自动化采集或商业用途，请遵守平台规则**。
 
